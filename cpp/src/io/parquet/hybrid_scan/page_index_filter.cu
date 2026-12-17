@@ -48,7 +48,7 @@ namespace {
  */
 struct page_stats_caster : public stats_caster_base {
   cudf::size_type total_rows;
-  std::span<metadata_base const> per_file_metadata;
+  std::span<std::shared_ptr<metadata_base> const> per_file_metadata;
   std::span<std::vector<size_type> const> row_group_indices;
 
   /**
@@ -94,12 +94,15 @@ struct page_stats_caster : public stats_caster_base {
       [&](auto src_idx) {
         auto const mapped_schema_idx = schema_indices_per_source[src_idx];
         auto const [ts_scale, is_narrowing_column] =
-          compute_conversion_info<T>(per_file_metadata[src_idx].schema[mapped_schema_idx]);
+          compute_conversion_info<T>(per_file_metadata[src_idx]->schema[mapped_schema_idx]);
+        // Min/max of a column with an UNDEFINED logical type can't be interpreted, so ignore them
+        auto const ignore_undefined_logical_type = parquet::detail::is_undefined_logical_type(
+          per_file_metadata[src_idx]->schema[mapped_schema_idx]);
 
         // For all column chunks in this source
         auto const& rg_indices = row_group_indices[src_idx];
         std::for_each(rg_indices.cbegin(), rg_indices.cend(), [&](auto rg_idx) {
-          auto const& row_group = per_file_metadata[src_idx].row_groups[rg_idx];
+          auto const& row_group = per_file_metadata[src_idx]->row_groups[rg_idx];
           // Find colchunk_iter in row_group.columns. Guaranteed to be found as already verified
           // in compute_page_row_offsets_and_colchunk_page_offsets()
           auto colchunk_iter =
@@ -109,7 +112,7 @@ struct page_stats_caster : public stats_caster_base {
           auto const page_offset_in_colchunk = col_chunk_page_offsets[page_offset_idx++];
           // INT96 min/max without INT96_TIMESTAMP_ORDER have no defined order, so ignore them
           auto const ignore_int96_min_max = parquet::detail::is_unordered_int96(
-            per_file_metadata[src_idx],
+            *per_file_metadata[src_idx],
             colchunk.meta_data.type,
             std::distance(row_group.columns.begin(), colchunk_iter));
 
@@ -152,8 +155,8 @@ struct page_stats_caster : public stats_caster_base {
             cuda::counting_iterator<std::size_t>{0},
             cuda::counting_iterator{num_pages_in_colchunk},
             [&](auto page_idx) {
-              auto const& min_value      = column_index.min_values[page_idx];
-              auto const& max_value      = column_index.max_values[page_idx];
+              auto const min_value = std::span<uint8_t const>{column_index.min_values[page_idx]};
+              auto const max_value = std::span<uint8_t const>{column_index.max_values[page_idx]};
               auto const column_page_idx = page_offset_in_colchunk + page_idx;
               // Check if the page is completely null
               if (column_index.null_pages[page_idx]) {
@@ -165,8 +168,9 @@ struct page_stats_caster : public stats_caster_base {
               }
 
               // Also ignore INT96 min/max that cannot bound the converted values
-              if (ignore_int96_min_max or
-                  int96_minmax_unusable<T>(colchunk.meta_data.type, min_value, max_value)) {
+              if (ignore_int96_min_max or ignore_undefined_logical_type or
+                  timestamp_minmax_unusable<T>(
+                    colchunk.meta_data.type, ts_scale, min_value, max_value)) {
                 host_column<T>::set_min_max(
                   min, max, column_page_idx, std::nullopt, std::nullopt, false, {});
               } else {
@@ -233,12 +237,10 @@ struct page_stats_caster : public stats_caster_base {
 
       std::vector<std::unique_ptr<column>> columns;
       columns.reserve(parquet::detail::stats_cols_per_column);
-      columns.emplace_back(min.to_device(dtype, stream, mr.get_output_mr()));
-      columns.emplace_back(max.to_device(dtype, stream, mr.get_output_mr()));
-      columns.emplace_back(
-        all_null.to_device(data_type{type_id::BOOL8}, stream, mr.get_output_mr()));
-      columns.emplace_back(
-        has_nan.to_device(data_type{type_id::BOOL8}, stream, mr.get_output_mr()));
+      columns.emplace_back(min.to_device(dtype, stream, mr));
+      columns.emplace_back(max.to_device(dtype, stream, mr));
+      columns.emplace_back(all_null.to_device(data_type{type_id::BOOL8}, stream, mr));
+      columns.emplace_back(has_nan.to_device(data_type{type_id::BOOL8}, stream, mr));
 
       return page_statistics_input{
         .column_index = column_index,
@@ -382,10 +384,8 @@ thrust::host_vector<bool> aggregate_reader_metadata::compute_data_page_mask(
 
   // Collect column schema indices from the input columns.
   auto column_schema_indices = std::vector<size_type>(input_columns.size());
-  std::transform(
-    input_columns.begin(), input_columns.end(), column_schema_indices.begin(), [](auto const& col) {
-      return col.schema_idx;
-    });
+  std::ranges::transform(
+    input_columns, column_schema_indices.begin(), &input_column_info::schema_idx);
 
   // Mapping a row mask to data pages only requires page row locations from the offset index.
   auto const has_offset_index =
